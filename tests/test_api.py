@@ -1,4 +1,4 @@
-"""端到端行为测试（ASGI 进程内，无需启动端口）。
+"""端到端行为测试（ASGI 进程内，另加一个真实 uvicorn 用例）。
 
 覆盖：
 1. 多泵合批、同泵按序推进、预测确定且非负
@@ -6,11 +6,16 @@
 3. 迟到旧批次（重复/同序号异内容）不能复活或覆盖预测
 4. 推理中更正：旧预测立即停供、按新读数续算、同批其他泵不受影响
 5. 并发交错（in-flight）下更正与迟到批次的安全性
+6. 同轮多泵对齐查询：齐备即返回、等待中补号/更正、超时只列缺预测的泵、
+   只随所查预测唤醒、断开/取消释放等待资源、参数校验
+7. 真实 uvicorn + 真实 TCP：断开等待中的查询后服务端及时释放等待资源
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,13 +23,16 @@ from pydantic import ValidationError
 
 from app.main import app
 from app.rnn import MODEL
-from app.schemas import SegmentIn
+from app.schemas import GroupQueryIn, SegmentIn
 import app.store as store_module
 
 
 @pytest.fixture()
 def client() -> TestClient:
-    return TestClient(app)
+    # 用带 lifespan 的上下文管理器，让所有请求共享同一事件循环/门户，
+    # 这样"等待中的查询"与处理上报的请求真正并发跑在同一循环里。
+    with TestClient(app) as test_client:
+        yield test_client
 
 
 def _seg(pump: str, seq: int, value: float, n: int = 4) -> dict:
@@ -299,3 +307,391 @@ def test_concurrent_interleaving_correction_and_late_batch(client: TestClient) -
     new_values = {p["base_seq"]: p["amplitude"] for p in final_preds[1:]}
     assert old_values.keys() == new_values.keys()
     assert all(old_values[k] != new_values[k] for k in old_values)
+
+
+# ---------------------------------------------------------------------------
+# 同轮多泵对齐查询 /predictions/group-query
+# ---------------------------------------------------------------------------
+
+def _group(
+    client: TestClient,
+    pumps: list[str],
+    target: int,
+    wait: float,
+) -> dict:
+    r = client.post(
+        "/predictions/group-query",
+        json={
+            "pump_ids": pumps,
+            "target_seq": target,
+            "max_wait_seconds": wait,
+        },
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+async def _group_async(
+    pumps: list[str], target: int, wait: float
+) -> dict:
+    import httpx
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as ac:
+        r = await ac.post(
+            "/predictions/group-query",
+            json={
+                "pump_ids": pumps,
+                "target_seq": target,
+                "max_wait_seconds": wait,
+            },
+        )
+        assert r.status_code == 200, r.text
+        return r.json()
+
+
+async def _post_async(path: str, payload: dict) -> dict:
+    import httpx
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as ac:
+        r = await ac.post(path, json=payload)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+
+def test_group_query_metadata_and_immediate_complete(client: TestClient) -> None:
+    _post_segments(
+        client,
+        [_seg("G1", 1, 0.1), _seg("G2", 1, 0.2), _seg("G3", 1, 0.3)],
+        "g-immediate",
+    )
+    openapi = client.get("/openapi.json").json()
+    assert "/predictions/group-query" in openapi["paths"]
+
+    body = _group(client, ["G1", "G2", "G3"], 2, 5.0)
+    assert body["complete"] is True
+    assert body["missing_pump_ids"] == []
+    assert [x["pump_id"] for x in body["predictions"]] == ["G1", "G2", "G3"]
+    assert body["waited_seconds"] < 1.0
+    # 整组预测都基于 target_seq-1 段、目标段一致，振幅与单泵查询一致
+    singles = {p: client.get(f"/predictions/{p}").json() for p in ("G1", "G2", "G3")}
+    for item in body["predictions"]:
+        pred = item["prediction"]
+        assert pred["base_seq"] == 1 and pred["target_seq"] == 2
+        assert pred["amplitude"] == singles[item["pump_id"]][0]["amplitude"]
+    # 不同泵同目标段的预测是不同值（不是复制同一条）
+    assert len({x["prediction"]["amplitude"] for x in body["predictions"]}) == 3
+
+
+def test_group_query_timeout_lists_only_missing_pumps(client: TestClient) -> None:
+    # G4 已入模到 2 段（目标段 2、3 都有有效预测）；
+    # G5 只入模第 1 段（目标段 2 有效、3 缺）；G6 还未上报过（都缺）。
+    _post_segments(client, [_seg("G4", 1, 0.1), _seg("G4", 2, 0.2)], "g-ready")
+    _post_segments(client, [_seg("G5", 1, 0.5)], "g-only-one")
+
+    before = time.monotonic()
+    body = _group(client, ["G4", "G5", "G6"], 3, 0.25)
+    elapsed = time.monotonic() - before
+    assert body["complete"] is False
+    assert body["predictions"] == []
+    assert body["missing_pump_ids"] == ["G5", "G6"]
+    assert 0.2 <= elapsed < 2.0, elapsed
+    assert body["waited_seconds"] >= 0.2
+    # 超时只列缺预测的泵，已齐的 G4 不重复列出
+    assert store_module.store.waiting_signal_count() == 0
+
+    # 等待 0 秒 = 不等待，直接按快照判定（目标段 2 对 G5 是有效的）
+    body = _group(client, ["G4", "G5"], 2, 0.0)
+    assert body["complete"] is True
+    body = _group(client, ["G4", "G5"], 3, 0.0)
+    assert body["complete"] is False and body["missing_pump_ids"] == ["G5"]
+    body = _group(client, ["G4"], 3, 0.0)
+    assert body["complete"] is True
+
+
+@pytest.mark.anyio
+async def test_group_query_wakes_only_for_queried_predictions() -> None:
+    """等待中只随所查预测变化重新核对，无关泵的动静不应唤醒/提前返回。"""
+
+    _post_segments(TestClient(app), [_seg("Q1", 1, 0.1)], "q-init")
+    # 目标段 2：Q1 已齐，Q2 缺；查询会进入等待
+    query_task = asyncio.create_task(_group_async(["Q1", "Q2"], 2, 5.0))
+    await asyncio.sleep(0.1)
+    assert not query_task.done()
+    assert store_module.store.waiting_signal_count() >= 1
+
+    # 与所查目标段无关：另一台泵上报、Q1 上报更高的段，都不应唤醒本次等待
+    await _post_async("/segments", {"segments": [_seg("Q9", 1, 0.9)]})
+    await _post_async("/segments", {"segments": [_seg("Q1", 2, 0.2)]})
+    await asyncio.sleep(0.1)
+    assert not query_task.done()
+
+    # 所查的 Q2 目标段预测出现：立即唤醒并整组返回
+    started = time.monotonic()
+    await _post_async("/segments", {"segments": [_seg("Q2", 1, 0.2)]})
+    body = await asyncio.wait_for(query_task, timeout=2.0)
+    assert time.monotonic() - started < 1.0
+    assert body["complete"] is True
+    assert [x["pump_id"] for x in body["predictions"]] == ["Q1", "Q2"]
+    # Q1 的整组值取目标段 2 的有效预测（其第 1 段产生的那条）
+    preds_q1 = TestClient(app).get("/predictions/Q1").json()
+    assert body["predictions"][0]["prediction"]["amplitude"] == preds_q1[0]["amplitude"]
+    assert store_module.store.waiting_signal_count() == 0
+
+
+@pytest.mark.anyio
+async def test_group_query_wakes_on_backfill_while_waiting() -> None:
+    _post_segments(TestClient(app), [_seg("W3", 1, 0.3)], "w3-first")
+
+    async def backfill() -> None:
+        await asyncio.sleep(0.2)
+        await _post_async("/segments", {"segments": [_seg("W4", 1, 0.4)]})
+
+    body, _ = await asyncio.gather(
+        _group_async(["W3", "W4"], 2, 5.0),
+        backfill(),
+    )
+    assert body["complete"] is True
+    assert body["missing_pump_ids"] == []
+    assert [x["pump_id"] for x in body["predictions"]] == ["W3", "W4"]
+    assert body["waited_seconds"] < 3.0
+
+
+@pytest.mark.anyio
+async def test_group_query_takes_corrected_value_when_waiting() -> None:
+    """等待中先就绪的预测被更正替换，整组结果须取更正后的有效值。"""
+    _post_segments(
+        TestClient(app),
+        [_seg("Y1", 1, 0.1), _seg("Y1", 2, 0.2), _seg("Y2", 1, 0.2)],
+        "y-init",
+    )
+    before = await _group_async(["Y1", "Y2"], 3, 0.0)
+    # 等待前：Y1 的目标段 3 已就绪，Y2 缺 -> 不齐
+    assert before["complete"] is False
+    assert before["missing_pump_ids"] == ["Y2"]
+    old_y1_target3 = TestClient(app).get("/predictions/Y1").json()[1]["amplitude"]
+
+    async def correct_then_backfill() -> None:
+        # 查询等的是 Y2 的目标段 3（Y2 只有第 1 段）；等待期间先更正
+        # 已就绪的 Y1 第 1 段（Y1 目标段 3 的有效值随之被重算），
+        # 再补 Y2 第 2 段让整组齐备。
+        await asyncio.sleep(0.15)
+        await _post_async(
+            "/corrections",
+            {"pump_id": "Y1", "seq": 1, "readings": [0.9, 0.9, 0.9]},
+        )
+        await asyncio.sleep(0.1)
+        await _post_async("/segments", {"segments": [_seg("Y2", 2, 0.5)]})
+
+    body, _ = await asyncio.gather(
+        _group_async(["Y1", "Y2"], 3, 5.0),
+        correct_then_backfill(),
+    )
+    assert body["complete"] is True
+    assert body["waited_seconds"] >= 0.15
+    new_y1 = body["predictions"][0]["prediction"]
+    # Y1 目标段 3 在更正前已就绪，但更正后其有效值被重算替换；
+    # 整组返回的是更正后的有效值，而不是更正前的陈旧值。
+    assert new_y1["target_seq"] == 3
+    assert new_y1["amplitude"] != old_y1_target3
+    settled = TestClient(app).get("/predictions/Y1").json()
+    assert new_y1["amplitude"] == settled[1]["amplitude"]
+    # 与单泵查询一致，且 Y2 为补报后算出的值
+    assert body["predictions"][1]["prediction"]["amplitude"] == (
+        TestClient(app).get("/predictions/Y2").json()[1]["amplitude"]
+    )
+
+
+@pytest.mark.anyio
+async def test_group_query_cancel_releases_waiting_resources() -> None:
+    _post_segments(TestClient(app), [_seg("Z1", 1, 0.1)], "z-init")
+
+    async def scenario() -> None:
+        task = asyncio.create_task(_group_async(["Z1", "Z2"], 3, 30.0))
+        await asyncio.sleep(0.15)
+        assert not task.done()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    await scenario()
+    # 取消（等价于客户端断开）后，等待者与信号都被释放，不残留
+    assert store_module.store.waiting_signal_count() == 0
+
+
+def test_group_query_validation(client: TestClient) -> None:
+    bad = [
+        {"pump_ids": [], "target_seq": 2, "max_wait_seconds": 1},
+        {"pump_ids": ["V"], "target_seq": 1, "max_wait_seconds": 1},
+        {"pump_ids": ["V"], "target_seq": 2, "max_wait_seconds": -1},
+        {"pump_ids": ["V"], "target_seq": 2, "max_wait_seconds": 10_000},
+    ]
+    for payload in bad:
+        r = client.post("/predictions/group-query", json=payload)
+        assert r.status_code == 422, payload
+
+    with pytest.raises(ValidationError):
+        GroupQueryIn(pump_ids=["V"], target_seq=2, max_wait_seconds=float("nan"))
+
+    # 重复泵号去重，返回顺序按首次出现
+    _post_segments(client, [_seg("DUP", 1, 0.1)], "dup")
+    body = _group(client, ["DUP", "DUP"], 2, 0.0)
+    assert [x["pump_id"] for x in body["predictions"]] == ["DUP"]
+
+
+@pytest.mark.anyio
+async def test_group_query_client_disconnect_releases_waiter() -> None:
+    """等待中的请求断开连接，应立刻结束并释放等待资源，而不是等满最长等待。"""
+    _post_segments(TestClient(app), [_seg("DC1", 1, 0.1)], "dc-init")
+    payload = json.dumps(
+        {"pump_ids": ["DC1", "DC2"], "target_seq": 2, "max_wait_seconds": 30}
+    ).encode()
+
+    body_sent = False
+    disconnected = False
+
+    async def receive() -> dict:
+        nonlocal body_sent
+        if not body_sent:
+            body_sent = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        return (
+            {"type": "http.disconnect"}
+            if disconnected
+            else {"type": "http.request", "body": b"", "more_body": True}
+        )
+
+    sent: list[dict] = []
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "path": "/predictions/group-query",
+        "raw_path": b"/predictions/group-query",
+        "root_path": "",
+        "scheme": "http",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("test", 1),
+        "server": ("test", 2),
+    }
+
+    task = asyncio.create_task(app(scope, receive, send))
+    await asyncio.sleep(0.3)
+    assert not task.done(), task.exception()
+    assert store_module.store.waiting_signal_count() >= 1
+    disconnected = True
+    started = time.monotonic()
+    await asyncio.wait_for(task, timeout=3.0)
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0, elapsed
+    assert store_module.store.waiting_signal_count() == 0
+    assert any(m["type"] == "http.response.start" for m in sent)
+
+
+@pytest.mark.anyio
+async def test_group_query_only_exists_while_waiting() -> None:
+    """等待资源按需创建、用完即释放，不随历史查询数量累积。"""
+    live = store_module.store
+    _post_segments(TestClient(app), [_seg("S1", 1, 0.1)], "s-init")
+    assert live.waiting_signal_count() == 0
+    # 齐备的查询根本不会创建信号
+    await _group_async(["S1"], 2, 0.0)
+    assert live.waiting_signal_count() == 0
+    # 有等待中的查询时才存在信号
+    task = asyncio.create_task(_group_async(["S1", "S2"], 2, 3.0))
+    await asyncio.sleep(0.1)
+    assert live.waiting_signal_count() == 2  # 每个被查泵一个信号
+    await _post_async("/segments", {"segments": [_seg("S2", 1, 0.2)]})
+    await task
+    assert live.waiting_signal_count() == 0
+
+
+# ---------------------------------------------------------------------------
+# 与真实 uvicorn 一致的 HTTP 服务器下验证等待行为（连接断开、持久等待）
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def live_server():
+    """在后台线程里跑真实 uvicorn，用真实 TCP 验证断连与并发行为。"""
+    import socket
+    import threading
+    import uvicorn
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    config = uvicorn.Config(
+        app, host="127.0.0.1", port=port, log_level="warning", lifespan="off"
+    )
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    for _ in range(100):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            time.sleep(0.05)
+    else:
+        raise RuntimeError("uvicorn 未能在 5 秒内启动")
+
+    yield f"http://127.0.0.1:{port}"
+    server.should_exit = True
+    thread.join(timeout=5)
+
+
+def _http(method: str, url: str, payload: dict | None = None, timeout: float = 10) -> dict:
+    import httpx
+
+    r = httpx.request(method, url, json=payload, timeout=timeout)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_disconnect_against_real_server(live_server: str) -> None:
+    """真实 TCP 断开后，服务端不等满最长等待，等待资源随即释放。"""
+    import http.client
+    import socket as socketlib
+
+    _http(
+        "POST",
+        f"{live_server}/segments",
+        {"segments": [_seg("LIVE1", 1, 0.1)]},
+    )
+    host, port = live_server.replace("http://", "").split(":")
+    body = json.dumps(
+        {"pump_ids": ["LIVE1", "LIVE2"], "target_seq": 2, "max_wait_seconds": 30}
+    ).encode()
+    conn = http.client.HTTPConnection(host, int(port), timeout=10)
+    conn.request(
+        "POST",
+        "/predictions/group-query",
+        body=body,
+        headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+    )
+    time.sleep(0.4)
+    # 真实断开：直接关掉底层 socket，不读响应
+    conn.sock.shutdown(socketlib.SHUT_RDWR)
+    conn.close()
+    started = time.monotonic()
+    live = store_module.store
+    # 断开后服务端应在 1 秒内发现并释放；最长等待是 30 秒，若未释放这里会超时
+    while live.waiting_signal_count() > 0 and time.monotonic() - started < 3.0:
+        time.sleep(0.05)
+    assert live.waiting_signal_count() == 0
+    # 服务仍然可用
+    res = _http(
+        "POST",
+        f"{live_server}/predictions/group-query",
+        {"pump_ids": ["LIVE1"], "target_seq": 2, "max_wait_seconds": 0},
+    )
+    assert res["complete"] is True

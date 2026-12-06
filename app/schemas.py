@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 MAX_READINGS = 10_000
+MAX_GROUP_WAIT_SECONDS = 300.0
 
 
 class SegmentIn(BaseModel):
@@ -146,3 +147,116 @@ class PumpStatusOut(BaseModel):
     model_version: int
     waiting: bool
     latest_prediction: PredictionOut | None
+
+
+class GroupQueryIn(BaseModel):
+    """同轮多泵预测的对齐查询：所有泵都要有预测到同一目标段，才整组返回。"""
+
+    pump_ids: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=200,
+        description="要对照的泵号列表；重复泵号会被去重，返回顺序按首次出现",
+    )
+    target_seq: int = Field(
+        ...,
+        ge=2,
+        description="预测目标段号；泵须已入模到 target_seq - 1 段才有该段的有效预测",
+    )
+    max_wait_seconds: float = Field(
+        ...,
+        ge=0,
+        le=MAX_GROUP_WAIT_SECONDS,
+        description=(
+            "最长等待秒数；0 表示只查一次不等待。期间任一被查泵的该目标段预测"
+            "新增/更正/失效都会重新核对，到期仍未齐则只列缺预测的泵"
+        ),
+    )
+
+    @field_validator("pump_ids")
+    @classmethod
+    def _non_empty_and_unique(cls, values: list[str]) -> list[str]:
+        seen: list[str] = []
+        for value in values:
+            if not value or not value.strip():
+                raise ValueError("pump_ids 不能包含空泵号")
+            if value not in seen:
+                seen.append(value)
+        if not seen:
+            raise ValueError("pump_ids 不能为空")
+        return seen
+
+    @field_validator("max_wait_seconds")
+    @classmethod
+    def _finite_wait(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("max_wait_seconds 必须为有限数值")
+        return value
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "pump_ids": ["P-101", "P-102"],
+                    "target_seq": 2,
+                    "max_wait_seconds": 10,
+                }
+            ]
+        }
+    }
+
+
+class GroupPredictionItem(BaseModel):
+    pump_id: str
+    prediction: PredictionOut
+
+
+class GroupQueryOut(BaseModel):
+    target_seq: int
+    complete: bool = Field(
+        ..., description="True=全部泵齐备，整组返回；False=到期仍有缺预测"
+    )
+    waited_seconds: float = Field(..., description="实际等待时长")
+    predictions: list[GroupPredictionItem] = Field(
+        ..., description="complete=True 时每个泵一条；complete=False 时为空"
+    )
+    missing_pump_ids: list[str] = Field(
+        ..., description="complete=False 时，列出该目标段没有有效预测的泵"
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "target_seq": 2,
+                    "complete": True,
+                    "waited_seconds": 0.0,
+                    "predictions": [
+                        {
+                            "pump_id": "P-101",
+                            "prediction": {
+                                "pump_id": "P-101",
+                                "base_seq": 1,
+                                "target_seq": 2,
+                                "amplitude": 0.42,
+                                "model_version": 1,
+                                "created_at": "2026-12-06T00:00:00.000000+00:00",
+                            },
+                        },
+                        {
+                            "pump_id": "P-102",
+                            "prediction": {
+                                "pump_id": "P-102",
+                                "base_seq": 1,
+                                "target_seq": 2,
+                                "amplitude": 0.37,
+                                "model_version": 1,
+                                "created_at": "2026-12-06T00:00:00.000000+00:00",
+                            },
+                        },
+                    ],
+                    "missing_pump_ids": [],
+                }
+            ]
+        }
+    }

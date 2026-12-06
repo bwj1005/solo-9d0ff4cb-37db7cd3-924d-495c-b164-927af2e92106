@@ -1,4 +1,4 @@
-"""FastAPI 入口：片段上报、补报、更正、预测与缺号查询。
+"""FastAPI 入口：片段上报、补报、更正、预测、缺号与同轮多泵对齐查询。
 
 启动方式：uvicorn app.main:app --host 0.0.0.0 --port 8000
 交互式文档：/docs（Swagger UI，可直接 Try it out）
@@ -9,13 +9,16 @@ from __future__ import annotations
 import asyncio
 import uuid
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 
 from .schemas import (
     BatchIn,
     BatchResponse,
     CorrectionIn,
     CorrectionResponse,
+    GroupPredictionItem,
+    GroupQueryIn,
+    GroupQueryOut,
     ItemResult,
     MissingResponse,
     PredictionOut,
@@ -29,7 +32,8 @@ app = FastAPI(
     description=(
         "按泵号接收从 1 编号的振动片段，用固定权重 NumPy 循环模型预测下一段"
         "振幅。支持缺号缓冲与补报续算、同泵状态按序传递、多泵合批、更正即时"
-        "失效与重放，且迟到的旧批次无法让已失效预测复活。"
+        "失效与重放，且迟到的旧批次无法让已失效预测复活。整组查询可等待同一"
+        "目标段的多泵预测齐备后一次返回。"
     ),
 )
 
@@ -37,6 +41,15 @@ app = FastAPI(
 @app.get("/health", tags=["运维"], summary="健康检查")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get(
+    "/diagnostics/waiters",
+    tags=["运维"],
+    summary="当前等待中的整组查询数量（用于核对到期/取消/断连后是否释放）",
+)
+async def waiters() -> dict[str, int]:
+    return {"waiting_queries": store.waiting_query_count()}
 
 
 @app.post(
@@ -113,6 +126,44 @@ async def get_predictions(pump_id: str) -> list[PredictionOut]:
     if store.get_pump(pump_id) is None:
         raise HTTPException(status_code=404, detail=f"泵 {pump_id} 不存在")
     return [PredictionOut(**item) for item in store.active_predictions(pump_id)]
+
+
+@app.post(
+    "/predictions/group-query",
+    response_model=GroupQueryOut,
+    tags=["查询"],
+    summary="同轮多泵对齐查询：指定目标段都有有效预测时整组返回（可等待）",
+    description=(
+        "传入泵号列表、预测目标段号与最长等待秒数。\n\n"
+        "- 一次查询内读到同一时点的整组有效预测；返回顺序即请求中的泵号顺序。\n"
+        "- 任一被查泵的该目标段尚无有效预测时，最多等待 `max_wait_seconds`；"
+        "只随**所查预测**的新增、更正替换或失效而重新核对，无关泵的动静不会"
+        "唤醒查询。\n"
+        "- 等待期间被更正替换的，整组结果取更正后的有效值；被更正停供、尚未"
+        "重算出的，重新转为等待。\n"
+        "- 到期仍不齐时 `complete=false`，`predictions` 为空，"
+        "`missing_pump_ids` 只列该段缺预测的泵。\n"
+        "- 等待中的请求断开连接即提前释放等待资源。"
+    ),
+)
+async def group_query(payload: GroupQueryIn, request: Request) -> GroupQueryOut:
+    # 请求体已由 FastAPI 读完；is_disconnected 只探查断开消息，不会误读请求体。
+    outcome = await store.await_group(
+        payload.pump_ids,
+        payload.target_seq,
+        payload.max_wait_seconds,
+        is_disconnected=request.is_disconnected,
+    )
+    return GroupQueryOut(
+        target_seq=outcome["target_seq"],
+        complete=outcome["complete"],
+        waited_seconds=outcome["waited_seconds"],
+        predictions=[
+            GroupPredictionItem(pump_id=item["pump_id"], prediction=PredictionOut(**item["prediction"]))
+            for item in outcome["predictions"]
+        ],
+        missing_pump_ids=outcome["missing_pump_ids"],
+    )
 
 
 @app.get(

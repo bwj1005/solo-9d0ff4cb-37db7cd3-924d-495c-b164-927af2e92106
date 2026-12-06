@@ -36,10 +36,59 @@
 | --- | --- | --- |
 | POST | `/segments` | 提交一批片段（可多泵合批），返回每片段 `applied`/`buffered`/`duplicate`/`stale` |
 | POST | `/corrections` | 更正已受理片段，返回停供的旧预测序号与重算的新预测 |
+| POST | `/predictions/group-query` | **同轮多泵对齐查询**：指定泵号列表 + 目标段号 + 最长等待，齐备时一次返回整组 |
 | GET | `/predictions/{pump_id}` | 查该泵当前**有效**预测（含基于段号、目标段号、振幅、模型版本） |
 | GET | `/missing/{pump_id}` | 查缺号、缓冲片段与等待状态 |
 | GET | `/pumps`、`/pumps/{pump_id}` | 泵列表/单泵推进状态与最新预测 |
-| GET | `/health` | 健康检查 |
+| GET | `/health`、`/diagnostics/waiters` | 健康检查 / 当前等待中的查询数（核对释放用） |
+
+### 同轮多泵对齐查询（`POST /predictions/group-query`）
+
+值班员对照同一轮多台泵的振幅时用它：传入 `pump_ids`、`target_seq`
+（预测目标段号）、`max_wait_seconds`（最长等待秒数）。
+
+- **一次返回同一时点整组**：请求循环里同步读快照，不会混入不同时刻的值；
+  返回顺序就是请求里的泵号顺序，重复泵号自动去重。每台泵的有效预测只取
+  `base_seq = target_seq - 1` 那条，所以"同一时点"是同一目标段。
+- **等多久**：有泵缺该段有效预测就等待，最多 `max_wait_seconds`（0 = 不等待）。
+- **只随所查预测变化重查**：内部按 `(泵号, 目标段号)` 建轻量信号，上报产生
+  该段预测、更正替换/停供该段预测都会唤醒；别的泵、别的段的上报与更正
+  不会唤醒。通知在更正整个算完后才发出，等待者读不到"停供了一半"的中间态。
+- **更正后取有效值**：等待中先就绪的预测被更正替换，整组返回的是更正后
+  的有效值；如果更正先让它停供、重算还没产出，查询会继续等，不会拿旧值。
+- **到期不齐**：`complete=false`、`predictions` 为空、`missing_pump_ids`
+  只列该目标段缺有效预测的泵（已齐的泵不会出现在里面）。
+- **释放等待**：到期、客户端断开、请求取消（异常退出）都在 `finally` 里
+  注销等待者并删除无人等待的信号；没有等待者时不创建信号，资源不累积。
+  `GET /diagnostics/waiters` 可实时看到当前等待中的查询数，用于核对释放。
+
+示例请求 / 响应（`/docs` 内直接 Try it out）：
+
+```json
+{"pump_ids": ["P-101", "P-102"], "target_seq": 2, "max_wait_seconds": 10}
+```
+
+```json
+{
+  "target_seq": 2,
+  "complete": true,
+  "waited_seconds": 0.0,
+  "predictions": [
+    {"pump_id": "P-101", "prediction": {"pump_id": "P-101", "base_seq": 1,
+      "target_seq": 2, "amplitude": 0.42, "model_version": 1, "created_at": "..."}},
+    {"pump_id": "P-102", "prediction": {"pump_id": "P-102", "base_seq": 1,
+      "target_seq": 2, "amplitude": 0.37, "model_version": 1, "created_at": "..."}}
+  ],
+  "missing_pump_ids": []
+}
+```
+
+到期不齐时：`{"target_seq": 2, "complete": false, "waited_seconds": 10.0,
+"predictions": [], "missing_pump_ids": ["P-102"]}`。
+
+> 顺序说明：`/predictions/group-query` 声明在 `/predictions/{pump_id}` 之后，
+> 路由按声明顺序匹配，静态段 `group-query` 不会被当成泵号。该接口是 POST
+> 查询（带请求体、会等待），`/docs` 里"Try it out"即可演示。
 
 ## 运行方式
 
@@ -69,9 +118,20 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 4. `POST /corrections` 更正第 2 段 → 响应列出停供的旧预测与新预测。
 5. 再次 `GET /predictions/P-101` 确认旧预测已消失、新预测生效。
 
+**同轮多泵对照**：
+
+1. 分别提交 `P-101`、`P-102` 的第 1 段。
+2. `POST /predictions/group-query` 填 `pump_ids=["P-101","P-102"]`、
+   `target_seq=2`、`max_wait_seconds=10` → 两台都有第 2 段预测，立即整组返回。
+3. 另起一台 `P-103` 只报第 1 段，再发一次同样的查询（把 `P-103` 加进去）→
+   请求挂起等待；在另一个 `/docs` 标签页补报 `P-103` 的第 2 段，等待立即返回整组。
+4. 若一直不补，等到期后返回 `complete=false`，`missing_pump_ids` 只列 `P-103`。
+5. 等待中通过 `/corrections` 更正 `P-101` 第 1 段 → 返回的 `P-101` 振幅是
+   更正后的新值，其余泵不受影响。
+
 ## 实际测了什么
 
-- **单元/接口测试 `tests/test_api.py`（10 个用例，全部通过）**：
+- **单元/接口测试 `tests/test_api.py`（21 个用例，全部通过）**：
   - 多泵合批、同泵按序推进、预测与模型手算结果一致且确定、非负；
   - 缺号缓冲 → 补报后续算（含 `/missing` 状态变化）；
   - 迟到重复批次幂等、迟到同序号异内容被拒且预测不变；
@@ -81,24 +141,48 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
   - 参数校验（序号 ≥1、非空片段、非有限数值拒绝、非法 JSON 422）；
   - **并发交错测试**：更正与两个迟到批次通过线程池并发打到同一台泵，
     验证任何交错顺序下旧预测都不会复活。
-- **真实端口冒烟 `scripts/smoke_test.py`（21 项断言，全部通过）**：
-  仅用标准库，对运行中的 uvicorn 走完整 HTTP 链路，覆盖上述全部主线。
+  - **同轮多泵对齐查询**：齐备即返回、整组值等于单泵有效预测、按请求顺序；
+    超时只列缺预测的泵且确实等到期；等待中被补齐缺号立即唤醒；等待中的
+    更正让整组取更正后的新值（与单泵查询一致）；无关泵/无关段的上报不唤醒；
+    等待资源随查询创建、结束即归零，不随历史累积；`max_wait_seconds=0`
+    不等待；空泵号/重复泵号/越界等待/NaN 的校验。
+  - **公平/隔离**：等待中只被所查预测唤醒，无关泵与无关段的上报/更正
+    不唤醒（测试里专门打无关上报后确认查询仍在等）。
+  - **真实 uvicorn + 真实 TCP**：等待中的查询被直接断开后，服务端在 1 秒内
+    发现并释放等待者（最长等待 30 秒，未释放会卡住），断连后服务仍可用。
+  - 另跑了临时压测：8 个并发等待查询 + 3 个并发更正写入，全部整组返回、
+    结束后等待信号归零；查询一个永不出现的泵号只走超时路径，无残留。
+- **真实端口冒烟 `scripts/smoke_test.py`（42 项断言，全部通过）**：
+  仅用标准库，对运行中的 uvicorn 走完整 HTTP 链路，覆盖上述全部主线，
+  含新增的整组查询：齐备返回、超时只列缺号、等待中补齐缺号唤醒、
+  等待中更正取新值、参数校验 422。
 - 另验证了两个独立实例化的模型对相同输入给出完全相同预测（固定权重确定性）。
 
 复现：
 
 ```bash
-.venv/bin/python -m pytest tests/ -v          # 接口测试
+.venv/bin/python -m pytest tests/ -v          # 接口测试（含真实 uvicorn 断连用例）
 .venv/bin/uvicorn app.main:app &              # 起服务
-.venv/bin/python scripts/smoke_test.py        # 真实 HTTP 冒烟
+.venv/bin/python -I scripts/smoke_test.py http://127.0.0.1:8000   # 真实 HTTP 冒烟
 ```
+
+> 本环境无 `pip`/`python3-venv` 包：`.venv` 是用
+> `python3 -m venv --without-pip` 建好后用 `get-pip.py` 补装的 pip，
+> 再 `pip install -r requirements.txt` + `pytest httpx`。
 
 ## 待完成 / 已知限制
 
 - 状态为**进程内存态**：重启即清空，未做持久化；多副本/多 worker 部署需要
   外接存储或会话粘性，当前 compose 只起单副本。
 - 本环境没有 Docker daemon，`Dockerfile` 与 `docker-compose.yml` 已编写但
-  **未在本机实际构建运行**，仅用本地 uvicorn 完成了等价验证。
+  **未在本机实际构建运行**，仅用本地 uvicorn 完成了等价验证（本机也没有
+  `docker` CLI，`docker compose up` 需在装有 Docker 的机器上执行）。
+- 对齐查询是**进程内等待**：等待者与信号都只在当前进程有效；多 worker/多副本
+  部署时等待者看不到别的进程的上报，需改为外接存储/消息通知。等待者按 0.25 秒
+  间隔轮询断连消息（Starlette 的 `is_disconnected` 本身不阻塞），最坏多占
+  0.25 秒才释放，不是推送式取消。
+- 单个查询的泵号上限 200、最长等待上限 300 秒（`MAX_GROUP_WAIT_SECONDS`），
+  防止长连接与超大广播；需要更大规模时应改为服务端推送或分页订阅。
 - 模型为演示用固定结构/固定权重，未做真实工况标定与精度评估；特征仅取
   均值/标准差/极差，未做信号预处理与量纲管理。
 - 未接入鉴权、限流与审计日志；更正历史仅做内存留档，未提供查询接口。

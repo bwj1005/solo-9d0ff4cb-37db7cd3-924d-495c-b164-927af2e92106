@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -23,6 +24,26 @@ MAX_SNAPSHOTS = 10_000  # 每台泵保留的入段前隐状态上限，防止无
 
 class SnapshotUnavailableError(RuntimeError):
     """请求更正的片段过早，其入模前隐状态快照已被上限回收。"""
+
+
+class PredictionSignal:
+    """按"泵 + 目标段"粒度广播预测变化，只唤醒查该目标段的等待者。
+
+    每次变化换一个新的 Event：等待者先记录自己看到的 Event，再在它上面
+    等待，醒来后重新核对状态。没有等待者时 store 会删除信号，等待资源
+    不会累积。
+    """
+
+    __slots__ = ("event", "waiters")
+
+    def __init__(self) -> None:
+        self.event = asyncio.Event()
+        self.waiters = 0
+
+    def notify(self) -> None:
+        token = self.event
+        self.event = asyncio.Event()
+        token.set()
 
 
 def _now_iso() -> str:
@@ -92,6 +113,8 @@ class PumpStore:
     def __init__(self) -> None:
         self._pumps: dict[str, PumpState] = {}
         self._guard = asyncio.Lock()  # 仅保护泵表本身的创建
+        # (pump_id, target_seq) -> 预测变化信号；只在有等待者时存在
+        self._signals: dict[tuple[str, int], PredictionSignal] = {}
 
     async def _get_pump(self, pump_id: str) -> PumpState:
         async with self._guard:
@@ -101,6 +124,40 @@ class PumpStore:
                 self._pumps[pump_id] = state
             return state
 
+    def _signal_for(self, pump_id: str, target_seq: int) -> PredictionSignal:
+        key = (pump_id, target_seq)
+        signal = self._signals.get(key)
+        if signal is None:
+            signal = PredictionSignal()
+            self._signals[key] = signal
+        return signal
+
+    def _notify(self, events: Sequence[tuple[str, int]]) -> None:
+        """广播预测变化；events 为 (pump_id, target_seq) 元组集合。
+
+        变化的种类：新预测产生、预测因更正被停供、预测被重算替换。三类都会
+        改变"该目标段当前是否有有效预测/有效值是多少"，所以一律通知。
+        只推进与本次变化相关的目标段，无等待者的信号不会被创建。
+        """
+        for key in events:
+            signal = self._signals.get(key)
+            if signal is not None:
+                signal.notify()
+
+    def _forget_signal_if_idle(self, pump_id: str, target_seq: int) -> None:
+        key = (pump_id, target_seq)
+        signal = self._signals.get(key)
+        if signal is not None and signal.waiters == 0:
+            del self._signals[key]
+
+    def waiting_signal_count(self) -> int:
+        """当前存活的等待信号数（含暂时没有等待者的过渡状态），供测试核对资源释放。"""
+        return len(self._signals)
+
+    def waiting_query_count(self) -> int:
+        """当前正在等待的查询数（每个信号按挂在其上的等待者计数）。"""
+        return sum(signal.waiters for signal in self._signals.values())
+
     def list_pumps(self) -> list[PumpState]:
         return list(self._pumps.values())
 
@@ -108,8 +165,13 @@ class PumpStore:
         return self._pumps.get(pump_id)
 
     # ------------------------------------------------------------------
-    def _apply_available_prefix(self, state: PumpState) -> list[PredictionRecord]:
-        """从 next_expected 开始，把所有连续到号的缓冲/新片段按序喂入模型。"""
+    def _apply_available_prefix(
+        self, state: PumpState
+    ) -> tuple[list[PredictionRecord], list[tuple[str, int]]]:
+        """从 next_expected 开始，把所有连续到号的缓冲/新片段按序喂入模型。
+
+        返回 (新预测列表, 需要通知的目标段)。
+        """
         produced: list[PredictionRecord] = []
         while state.next_expected_seq in state.buffered:
             seq = state.next_expected_seq
@@ -129,7 +191,8 @@ class PumpStore:
             state.predictions[seq] = pred
             produced.append(pred)
         self._trim_snapshots(state)
-        return produced
+        events = [(state.pump_id, rec.base_seq + 1) for rec in produced]
+        return produced, events
 
     @staticmethod
     def _trim_snapshots(state: PumpState) -> None:
@@ -198,8 +261,9 @@ class PumpStore:
                 }
 
             state.buffered[seq] = record
-            produced = self._apply_available_prefix(state)
+            produced, events = self._apply_available_prefix(state)
             if produced:
+                self._notify(events)
                 latest = produced[-1]
                 applied_seqs = [p.base_seq for p in produced]
                 if len(produced) == 1:
@@ -278,6 +342,7 @@ class PumpStore:
             # 1) 立即停供从更正段起产生的全部旧预测
             now = _now_iso()
             invalidated = sorted(s for s in state.predictions if s >= seq)
+            invalidated_targets = [(pump_id, base + 1) for base in invalidated]
             for base in invalidated:
                 rec = state.predictions.pop(base)
                 rec.active = False
@@ -303,10 +368,15 @@ class PumpStore:
                 model_version=state.model_version,
                 ingested_at=now,
             )
-            new_records = self._apply_available_prefix(state)
+            new_records, events = self._apply_available_prefix(state)
             new_predictions = [
                 _prediction_dto(pump_id, rec) for rec in new_records
             ]
+            # 停供事件也在其中：目标段从"有有效预测"变成"暂无有效预测"，
+            # 等待同一目标段的查询必须被唤醒重新核对；重算替换同样必须唤醒。
+            # 通知放在同步块内完成，等待者只会在本次更正全部算完后才查看状态，
+            # 永远读不到"停供了一半"的中间态。
+            self._notify(invalidated_targets + events)
             return {
                 "status": "corrected",
                 "invalidated_base_seqs": invalidated,
@@ -368,6 +438,148 @@ class PumpStore:
             "waiting": bool(state.buffered),
             "latest_prediction": latest,
         }
+
+    # ------------------------------------------------------------------
+    # 同轮多泵预测的对齐查询
+    # ------------------------------------------------------------------
+    def group_snapshot(
+        self, pump_ids: Sequence[str], target_seq: int
+    ) -> tuple[dict[str, dict[str, Any]], list[str]]:
+        """一次同步读出该目标段的有效预测快照。
+
+        返回 (齐备的 pump_id -> 预测 DTO 映射, 缺预测的 pump_id 列表)。
+        只读事件循环线程内的一致快照，不会看到"更正失效了一半"的中间态。
+        """
+        complete: dict[str, dict[str, Any]] = {}
+        missing: list[str] = []
+        for pump_id in pump_ids:
+            state = self._pumps.get(pump_id)
+            # 有效预测只可能来自 base_seq = target_seq - 1；已失效的旧预测
+            # 会从 predictions 中移除，因此这里绝不会把停供值当成有效值。
+            record = (
+                state.predictions.get(target_seq - 1) if state is not None else None
+            )
+            if record is None or not record.active:
+                missing.append(pump_id)
+            else:
+                complete[pump_id] = _prediction_dto(pump_id, record)
+        return complete, missing
+
+    async def await_group(
+        self,
+        pump_ids: Sequence[str],
+        target_seq: int,
+        max_wait_seconds: float,
+        is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+    ) -> dict[str, Any]:
+        """等待整组齐备；只随所查预测变化重新核对，到期/断连即释放等待。
+
+        - 每个被查泵的 target_seq 都有一个独立信号；等待时同时等所有这些
+          信号，任一所查预测新增、更正替换或失效停供都会立刻醒来重查。
+        - 与所查目标段无关的上报/更正不会唤醒本查询。
+        - 到期、客户端断开或异常退出时，在 finally 里注销等待者并删除无人
+          等待的信号，不残留等待资源。
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max_wait_seconds
+        started = loop.time()
+
+        def elapsed() -> float:
+            return round(loop.time() - started, 3)
+
+        def complete_result() -> dict[str, Any] | None:
+            complete, missing = self.group_snapshot(pump_ids, target_seq)
+            if missing:
+                return None
+            return {
+                "target_seq": target_seq,
+                "complete": True,
+                "waited_seconds": elapsed(),
+                "predictions": [
+                    {"pump_id": p, "prediction": complete[p]} for p in pump_ids
+                ],
+                "missing_pump_ids": [],
+            }
+
+        # 首次核对是同步的：已经齐备就直接返回，不创建任何等待信号。
+        result = complete_result()
+        if result is not None:
+            return result
+
+        signals = [self._signal_for(p, target_seq) for p in pump_ids]
+        for signal in signals:
+            signal.waiters += 1
+        try:
+            while True:
+                result = complete_result()
+                if result is not None:
+                    return result
+                _, missing = self.group_snapshot(pump_ids, target_seq)
+
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return {
+                        "target_seq": target_seq,
+                        "complete": False,
+                        "waited_seconds": elapsed(),
+                        "predictions": [],
+                        "missing_pump_ids": missing,
+                    }
+
+                # 记下当前各信号的事件；即便通知恰好发生在检查之间，事件也
+                # 早已置位，下一次 wait 会立刻返回，不会睡过一轮变化。
+                tokens = [s.event for s in signals]
+
+                async def wait_change() -> bool:
+                    """等待一次变化/到期/断开；返回 True 表示客户端已断开。"""
+                    wake_tasks = [asyncio.create_task(token.wait()) for token in tokens]
+
+                    async def watch_disconnect() -> bool:
+                        # is_disconnected() 自身不阻塞（内部即时取消），按固定
+                        # 间隔轮询；只有真的收到断开消息才返回 True。
+                        while True:
+                            if await is_disconnected():
+                                return True
+                            await asyncio.sleep(0.25)
+
+                    watcher = (
+                        asyncio.create_task(watch_disconnect())
+                        if is_disconnected is not None
+                        else None
+                    )
+                    tasks = set(wake_tasks) | ({watcher} if watcher else set())
+                    try:
+                        done, _ = await asyncio.wait(
+                            tasks,
+                            timeout=remaining,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        for task in tasks:
+                            task.cancel()
+                        # 取消后确保任务收尾，避免 "Task was destroyed" 噪声
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                    return bool(
+                        watcher is not None
+                        and watcher.done()
+                        and not watcher.cancelled()
+                        and watcher.result()
+                    )
+
+                if await wait_change():
+                    # 客户端已断开：没有人再收响应，立即返回（finally 释放等待资源）
+                    return {
+                        "target_seq": target_seq,
+                        "complete": False,
+                        "waited_seconds": round(loop.time() - started, 3),
+                        "predictions": [],
+                        "missing_pump_ids": missing,
+                    }
+        finally:
+            for signal in signals:
+                signal.waiters -= 1
+            for pump_id in pump_ids:
+                self._forget_signal_if_idle(pump_id, target_seq)
 
 
 # 进程级单例（单 uvicorn worker；内存态，重启清空）
